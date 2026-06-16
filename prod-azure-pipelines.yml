@@ -1,0 +1,73 @@
+# =============================================================================
+# Azure DevOps pipeline: Azure-native Datadog monitor (Terraform)
+#
+# Pattern: Validate -> Plan (publish artifact) -> Apply (approved plan).
+# - Plan/Validate run on PRs and main so reviewers see the diff pre-merge.
+# - Apply runs only on main and is gated by an Environment approval check.
+# - Auth uses an ARM service connection with Workload Identity Federation
+#   (no long-lived secret in the pipeline).
+# - Remote state in Azure Blob Storage, one state key per environment.
+#
+# NOTE: datadog_api_key / datadog_app_key here only LINK the Datadog org on
+# first create -- Azure auth itself uses the monitor's managed identity. They
+# still come from the Library variable group, never from a committed file.
+#
+# ONE-TIME SETUP (in the Azure DevOps UI, not YAML):
+#   1. ARM service connection with Workload Identity Federation -> set
+#      `serviceConnection`. The identity needs Owner on the target subscription
+#      (to create the Microsoft.Datadog resource + register the RP).
+#   2. Environment named to match `adoEnvironment`, with an Approval check.
+#   3. An EXISTING Azure Key Vault (set `keyVaultName`) that already holds
+#      secrets `datadog-api-key` and `datadog-app-key`, with the WIF service
+#      connection's identity granted GET on secrets ("Key Vault Secrets User"
+#      RBAC or a Get/List access policy). This pipeline only reads them.
+#   4. Pre-create the state storage account/container (backend/bootstrap-state.sh).
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - '**/*.tf'
+      - '**/*.tfvars'
+      - 'pipelines/**'
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - '**/*.tf'
+      - '**/*.tfvars'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - name: workingDirectory
+    value: '$(System.DefaultWorkingDirectory)'
+  - name: terraformVersion
+    value: '1.9.8'
+
+# Per-environment backend, Key Vault, and service connection. Each environment
+# has its OWN remote-state storage account (and typically its own subscription,
+# WIF service connection, and Key Vault). Edit the values per environment.
+stages:
+  # Each environment is a full Validate -> Plan -> Apply set. The template
+  # suffixes stage names with the environmentName, so they don't collide.
+  # Each Apply is gated by its own ADO Environment approval check.
+  - template: pipelines/terraform-stages.yml
+    parameters:
+      environmentName: 'prod'
+      adoEnvironment: 'datadog-native-prod'
+      serviceConnection: 'sc-terraform-datadog-native-prod'
+      workingDirectory: $(workingDirectory)
+      keyVaultName: '<KEY_VAULT_NAME>'                         # prod's existing Key Vault
+      appKeySecretName: '<DATADOG_APP_KEY_SECRET_NAME>'   # secret name in prod Key Vault for the Datadog app key
+      apiKeySecretName: '<DATADOG_API_KEY_SECRET_NAME>'   # secret name in prod Key Vault for the Datadog API key
+      # Start in warn mode; set false to enforce (block on findings).
+      securityScanSoftFail: true
+      terraformVersion: $(terraformVersion)

@@ -1,0 +1,23 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Plan output (published as a pipeline artifact instead)
+tfplan
+*.tfplan
+
+# Secret-bearing var files. The non-secret per-env files under environments/
+# ARE committed; never commit a tfvars containing keys.
+terraform.tfvars
+*.auto.tfvars
+secrets.tfvars
+
+# Local overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json

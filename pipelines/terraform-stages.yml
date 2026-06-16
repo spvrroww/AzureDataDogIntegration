@@ -1,0 +1,275 @@
+# =============================================================================
+# Reusable Terraform stage template.
+# Implements the plan-artifact-approve-apply pattern:
+#   1. Validate  - fmt check, init, validate (runs anywhere, incl. PRs)
+#   2. Plan      - produces a binary plan, published as a pipeline artifact
+#   3. Apply     - downloads that exact plan and applies it, gated by an
+#                  Environment approval check (configured in the ADO UI)
+#
+# Apply runs ONLY on the main branch. Plan/Validate run on PRs too, so reviewers
+# see the diff before merge.
+#
+# Secrets: Datadog API/app keys are fetched at runtime from Azure Key Vault via
+# the AzureKeyVault@2 task, authenticated by the SAME WIF service connection
+# used for Terraform. No secrets are stored in the pipeline, a variable group,
+# or the repo. Each fetched secret becomes a job-scoped pipeline variable named
+# after the Key Vault secret name.
+# =============================================================================
+
+parameters:
+  - name: environmentName        # logical name (e.g. prod) - used for state key + tfvars
+    type: string
+  - name: adoEnvironment          # Azure DevOps Environment name (holds the approval check)
+    type: string
+  - name: serviceConnection       # ARM service connection (workload identity federation)
+    type: string
+  - name: workingDirectory        # dir containing the root Terraform to apply
+    type: string
+  - name: keyVaultName            # Azure Key Vault holding the Datadog secrets
+    type: string
+  - name: apiKeySecretName        # Key Vault secret name for the Datadog API key
+    type: string
+  - name: appKeySecretName        # Key Vault secret name for the Datadog app key
+    type: string
+  - name: applyOnBranch
+    type: string
+    default: 'refs/heads/main'
+  - name: terraformVersion        # needed for the terraform install task, and to ensure consistency across stages
+    type: string
+    default: '1.9.8'     
+  - name: checkovVersion          # no first party task, so we install via pip. Pin to a known-good version to avoid security risks.
+    type: string
+    default: '3.2.334'
+  - name: tflintVersion           # no first party task, so we install via curl. Pin to a known-good version to avoid security risks.
+    type: string
+    default: 'v0.53.0'
+  - name: gitleaksVersion       # no first party task, so we install via curl. Pin to a known-good version to avoid security risks.
+    type: string
+    default: '8.21.2'             
+  # Security scanning. soft_fail=true reports findings without failing the build
+  # (start here, triage the baseline, then flip to false to enforce).
+  - name: securityScanSoftFail
+    type: boolean
+
+
+stages:
+  # ---------------------------------------------------------------------------
+  - stage: Validate_${{ parameters.environmentName }}
+    displayName: 'Validate (${{ parameters.environmentName }})'
+    jobs:
+      - job: validate
+        displayName: 'fmt / init / validate'
+        steps:
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform ${{ parameters.terraformVersion }}'
+            inputs:
+              terraformVersion: ${{ parameters.terraformVersion }}
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform fmt -check'
+            inputs:
+              provider: 'azurerm'
+              command: 'custom'
+              customCommand: 'fmt'
+              commandOptions: '-check -recursive'
+              workingDirectory: ${{ parameters.workingDirectory }}
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: ${{ parameters.workingDirectory }}
+              backendServiceArm: ${{ parameters.serviceConnection }}
+              # Backend values come from the committed per-env .hcl file (single
+              # source of truth, shared with local runs). Auth still via the service connection.
+              commandOptions: '-input=false -backend-config=environments/${{ parameters.environmentName }}.backend.hcl'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Validate'
+            inputs:
+              provider: 'azurerm'
+              command: 'validate'
+              workingDirectory: ${{ parameters.workingDirectory }}
+
+      # Security scanning runs alongside fmt/validate, on PRs and main. Both
+      # jobs must pass for the Validate stage to succeed (unless soft_fail).
+      - job: security_scan
+        displayName: 'Security scans (Checkov / TFLint / Gitleaks)'
+        steps:
+          # --- TFLint: linting + azurerm ruleset (deprecations, invalid args) ---
+          - script: |
+              set -euo pipefail
+              curl -sSL https://raw.githubusercontent.com/terraform-linters/tflint/${{ parameters.tflintVersion }}/install_linux.sh | bash
+              tflint --version
+              tflint --init
+              tflint --recursive --format compact
+            displayName: 'TFLint'
+            workingDirectory: ${{ parameters.workingDirectory }}
+            continueOnError: ${{ parameters.securityScanSoftFail }}
+
+          # --- Checkov: Terraform IaC misconfiguration scan ---
+          - script: |
+              set -euo pipefail
+              python3 -m pip install --upgrade pip
+              pip install "checkov==${{ parameters.checkovVersion }}"
+              SOFT=""
+              if [ "${{ parameters.securityScanSoftFail }}" = "True" ]; then SOFT="--soft-fail"; fi
+              checkov -d . \
+                --framework terraform \
+                --quiet --compact \
+                --output cli --output junitxml \
+                --output-file-path console,$(Build.ArtifactStagingDirectory)/checkov-report.xml \
+                $SOFT
+            displayName: 'Checkov IaC scan'
+            workingDirectory: ${{ parameters.workingDirectory }}
+
+          - task: PublishTestResults@2
+            displayName: 'Publish Checkov results'
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(Build.ArtifactStagingDirectory)/checkov-report.xml'
+              testRunTitle: 'Checkov (${{ parameters.environmentName }})'
+              failTaskOnFailedTests: false
+
+          # --- Gitleaks: secret scanning across the repo ---
+          - script: |
+              set -euo pipefail
+              VER="${{ parameters.gitleaksVersion }}"
+              curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_x64.tar.gz" -o gitleaks.tar.gz
+              tar -xzf gitleaks.tar.gz gitleaks
+              chmod +x gitleaks
+              ./gitleaks version
+              EXIT=0
+              ./gitleaks detect --source . --redact --report-format sarif \
+                --report-path "$(Build.ArtifactStagingDirectory)/gitleaks.sarif" --verbose || EXIT=$?
+              if [ "$EXIT" -ne 0 ]; then
+                echo "Gitleaks found potential secrets (exit $EXIT)."
+                if [ "${{ parameters.securityScanSoftFail }}" = "True" ]; then
+                  echo "soft_fail enabled - not failing the build."
+                else
+                  exit "$EXIT"
+                fi
+              fi
+            displayName: 'Gitleaks secret scan'
+            workingDirectory: ${{ parameters.workingDirectory }}
+
+          - publish: '$(Build.ArtifactStagingDirectory)/gitleaks.sarif'
+            artifact: 'gitleaks-sarif-${{ parameters.environmentName }}'
+            displayName: 'Publish Gitleaks SARIF'
+            condition: succeededOrFailed()
+
+  # ---------------------------------------------------------------------------
+  - stage: Plan_${{ parameters.environmentName }}
+    displayName: 'Plan (${{ parameters.environmentName }})'
+    dependsOn: Validate_${{ parameters.environmentName }}
+    condition: succeeded()
+    jobs:
+      - job: plan
+        displayName: 'Terraform Plan'
+        steps:
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform ${{ parameters.terraformVersion }}'
+            inputs:
+              terraformVersion: ${{ parameters.terraformVersion }}
+
+          # Fetch only the two Datadog secrets from Key Vault (WIF auth).
+          - task: AzureKeyVault@2
+            displayName: 'Fetch Datadog secrets from Key Vault'
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              KeyVaultName: ${{ parameters.keyVaultName }}
+              SecretsFilter: '${{ parameters.apiKeySecretName }},${{ parameters.appKeySecretName }}'
+              RunAsPreJob: false
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: ${{ parameters.workingDirectory }}
+              backendServiceArm: ${{ parameters.serviceConnection }}
+              # Backend values come from the committed per-env .hcl file (single
+              # source of truth, shared with local runs). Auth still via the service connection.
+              commandOptions: '-input=false -backend-config=environments/${{ parameters.environmentName }}.backend.hcl'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Plan -> tfplan'
+            inputs:
+              provider: 'azurerm'
+              command: 'plan'
+              workingDirectory: ${{ parameters.workingDirectory }}
+              environmentServiceNameAzureRM: ${{ parameters.serviceConnection }}
+              # var-file supplies non-secret config; secrets come from Key Vault
+              # as TF_VAR_* env vars below. The AzureKeyVault task exposes each
+              # secret as a pipeline variable named after the secret.
+              commandOptions: '-input=false -var-file="environments/${{ parameters.environmentName }}.tfvars" -out=$(Build.ArtifactStagingDirectory)/tfplan'
+            env:
+              TF_VAR_datadog_api_key: $(${{ parameters.apiKeySecretName }})
+              TF_VAR_datadog_app_key: $(${{ parameters.appKeySecretName }})
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish plan artifact'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/tfplan'
+              artifact: 'tfplan-${{ parameters.environmentName }}'
+              publishLocation: 'pipeline'
+
+  # ---------------------------------------------------------------------------
+  - stage: Apply_${{ parameters.environmentName }}
+    displayName: 'Apply (${{ parameters.environmentName }})'
+    dependsOn: Plan_${{ parameters.environmentName }}
+    # Apply only from main, only if plan succeeded. Approval is enforced by the
+    # Environment check, not here.
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], '${{ parameters.applyOnBranch }}'))
+    jobs:
+      - deployment: apply
+        displayName: 'Terraform Apply (approved plan)'
+        environment: ${{ parameters.adoEnvironment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform ${{ parameters.terraformVersion }}'
+                  inputs:
+                    terraformVersion: ${{ parameters.terraformVersion }}
+
+                - download: current
+                  artifact: 'tfplan-${{ parameters.environmentName }}'
+                  displayName: 'Download approved plan'
+
+                # Fetch only the two Datadog secrets from Key Vault (WIF auth).
+                - task: AzureKeyVault@2
+                  displayName: 'Fetch Datadog secrets from Key Vault'
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    KeyVaultName: ${{ parameters.keyVaultName }}
+                    SecretsFilter: '${{ parameters.apiKeySecretName }},${{ parameters.appKeySecretName }}'
+                    RunAsPreJob: false
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform Init'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'init'
+                    workingDirectory: ${{ parameters.workingDirectory }}
+                    backendServiceArm: ${{ parameters.serviceConnection }}
+                    # Backend values come from the committed per-env .hcl file (single
+                    # source of truth, shared with local runs). Auth still via the service connection.
+                    commandOptions: '-input=false -backend-config=environments/${{ parameters.environmentName }}.backend.hcl'
+
+                - task: TerraformTaskV4@4
+                  displayName: 'Terraform Apply (exact reviewed plan)'
+                  inputs:
+                    provider: 'azurerm'
+                    command: 'apply'
+                    workingDirectory: ${{ parameters.workingDirectory }}
+                    environmentServiceNameAzureRM: ${{ parameters.serviceConnection }}
+                    commandOptions: '-input=false $(Pipeline.Workspace)/tfplan-${{ parameters.environmentName }}/tfplan'
+                  env:
+                    TF_VAR_datadog_api_key: $(${{ parameters.apiKeySecretName }})
+                    TF_VAR_datadog_app_key: $(${{ parameters.appKeySecretName }})
